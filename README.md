@@ -96,7 +96,7 @@ malloc_lab_docker/
 
 ## 7. C 파일에 브레이크포인트 설정 후 디버깅 (F5)
 
-이제 본격적으로 문제를 풀 시간입니다. `malloc-lab/README.md` 파일을 참조하셔서 rbtree 문제를 풀어보세요.
+이제 본격적으로 문제를 풀 시간입니다. `malloc-lab/README.md` 파일을 참조해서 malloc lab 과제를 진행하세요.
 
 C 언어로 문제를 풀다가 디버깅이 필요하시면 소스코드에 BreakPoint를 설정한 뒤에 키보드에서 `F5`를 눌러 디버깅을 시작할 수 있습니다.`F5`를 누르면 `malloc-lab`폴더에서 `mdriver -V -f short1-bal.rep` 를 실행하여 테스트 코드를 디버깅 모드로 실행합니다.
 - 참고로 변수, 메모리, 스택, 출력 등을 VSCode에서 확인할 수도 있습니다.
