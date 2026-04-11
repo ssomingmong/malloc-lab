@@ -42,13 +42,57 @@ team_t team = {
 
 #define SIZE_T_SIZE (ALIGN(sizeof(size_t)))
 
+//---------------------------------------------------------------------------
+//기본 크기
+#define WSIZE 4     //word size 4바이트
+#define DSIZE 8     //double word size 8바이트
+#define CHUNKSIZE (1<<12)   //힙 공간이 부족할 때 운영체제에 추가로 요청하는 메모리의 기본 단위 (1<<12 쉬프트 연산을하면 2^12 값인 4096이 나옴)
+
+//큰 값 고르기
+#define MAX(x, y) ((x) > (y)? (x) : (y))    //요청크기와 기본 확장 크기 중 큰 쪽을 선택해야할 때 자주 쓴다.
+
+//크기와 할당 상태를 한 값에 넣기
+#define PACK(size, alloc) ((size) | (alloc))    //블록의 크기와 현재 사용 중인지 할당 여부 두 가지 정보를 하나의 4바이트 안에 합쳐서 넣어줌
+
+//메모리 읽기 / 쓰기
+#define GET(p) (*(unsigned int *)(p))   //p가 가리키는 곳에 있는 4바이트 정수 읽으라는 뜻
+#define PUT(p, val) (*(unsigned int *)(p) = (val))  //p가 가리키는 곳의 값에 val을 대입
+
+//크기와 할당 여부 꺼내기
+#define GET_SIZE(p) (GET(p) & ~0x7) //뒤의 3비트를 지운다.
+#define GET_ALLOC(p) (GET(p) & 0x1)    //맨 마지막 1비트만 본다.
+
+//헤더 위치 찾기
+#define HDRP(bp) ((char *)(bp) - WSIZE)
+
+//푸터 위치 찾기
+#define FTRP(bp) ((char *)(bp) + GET_SIZE(HDRP(bp)) - DSIZE)
+
+//다음 블록 찾기
+#define NEXT_BLKP(bp) ((char *)(bp) + GET_SIZE(((char *)(bp) - WSIZE)))
+
+//이전 블록 찾기
+#define PREV_BLKP(bp) ((char *)(bp) - GET_SIZE(((char *)(bp) - DSIZE)))
+
+static char *heap_listp;
+//---------------------------------------------------------------------------
 /*
  * mm_init - malloc 패키지를 초기화한다.
  */
 int mm_init(void)
 {
+    if((heap_listp = mem_sbrk(4 * WSIZE)) == (void*) - 1) return -1;    //시작 구조 놓을 공간 확보
+
+    PUT(heap_listp, 0); //패딩
+    PUT(heap_listp + (1 * WSIZE), PACK(DSIZE, 1));  //프롤로그 헤더
+    PUT(heap_listp + (2 * WSIZE), PACK(DSIZE, 1));  //플로로그 푸터
+    PUT(heap_listp + (3 * WSIZE), PACK(0, 1));  //에필로그 헤더
+    heap_listp += DSIZE;    //기준 포인터 이동
+    
+    if(extend_heap(CHUNKSIZE/WSIZE) == NULL) return -1; //실제로 사용할 첫 free block을 만들기 위해 힙을 한 번 더 늘린다. 실패하면 -1 반환
+    
     return 0;
-}
+}   
 
 /*
  * mm_malloc - brk 포인터를 늘려 새 블록을 할당한다.
