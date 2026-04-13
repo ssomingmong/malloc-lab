@@ -75,24 +75,241 @@ team_t team = {
 #define PREV_BLKP(bp) ((char *)(bp) - GET_SIZE(((char *)(bp) - DSIZE)))
 
 static char *heap_listp;
-//---------------------------------------------------------------------------
+static void *extend_heap(size_t words);
+static void *coalesce(void *bp);
+static void *find_fit(size_t asize);
+static void place(void *bp, size_t asize);
+
 /*
- * mm_init - malloc 패키지를 초기화한다.
+ * mm_init
+ * 힙을 처음 사용할 수 있는 기본 형태로 세팅하는 함수.
+ *
+ * 이 함수가 하는 일:
+ * 1. 패딩 / 프롤로그 / 에필로그를 메모리에 기록한다.
+ * 2. heap_listp를 이후 블록 순회에 편한 위치로 옮긴다.
+ * 3. 실제로 malloc이 사용할 첫 free block을 만들기 위해 extend_heap을 호출한다.
+ *
+ * 왜 필요한가:
+ * - 힙의 맨 앞과 맨 끝을 일반 블록처럼 다루기 위해
+ * - 이후 coalesce, NEXT_BLKP 같은 매크로 계산을 안전하게 하기 위해
  */
 int mm_init(void)
 {
-    if((heap_listp = mem_sbrk(4 * WSIZE)) == (void*) - 1) return -1;    //시작 구조 놓을 공간 확보
+    /* [패딩][프롤로그 헤더][프롤로그 푸터][에필로그 헤더]
+     * 총 4워드(16바이트) 공간 확보
+     */
+    if ((heap_listp = mem_sbrk(4 * WSIZE)) == (void *)-1)
+        return -1;
 
-    PUT(heap_listp, 0); //패딩
-    PUT(heap_listp + (1 * WSIZE), PACK(DSIZE, 1));  //프롤로그 헤더
-    PUT(heap_listp + (2 * WSIZE), PACK(DSIZE, 1));  //플로로그 푸터
-    PUT(heap_listp + (3 * WSIZE), PACK(0, 1));  //에필로그 헤더
-    heap_listp += DSIZE;    //기준 포인터 이동
-    
-    if(extend_heap(CHUNKSIZE/WSIZE) == NULL) return -1; //실제로 사용할 첫 free block을 만들기 위해 힙을 한 번 더 늘린다. 실패하면 -1 반환
-    
+    /* 정렬을 맞추기 위한 패딩 */
+    PUT(heap_listp, 0);
+
+    /* 프롤로그 블록:
+     * 크기 8바이트(헤더+푸터), 할당된 가짜 블록
+     * 맨 앞 경계 처리를 쉽게 하기 위해 둔다
+     */
+    PUT(heap_listp + (1 * WSIZE), PACK(DSIZE, 1));   // 프롤로그 헤더
+    PUT(heap_listp + (2 * WSIZE), PACK(DSIZE, 1));   // 프롤로그 푸터
+
+    /* 힙 끝을 표시하는 에필로그 헤더
+     * 크기 0, 할당 상태 1로 둔다
+     */
+    PUT(heap_listp + (3 * WSIZE), PACK(0, 1));
+
+    /* heap_listp는 이후 블록 순회에서 기준 포인터로 사용한다.
+     * 패딩이 아닌 프롤로그 블록 쪽을 가리키도록 이동
+     */
+    heap_listp += DSIZE;
+
+    /* 실제로 사용할 첫 free block을 만들기 위해 힙을 한 번 더 확장 */
+    if (extend_heap(CHUNKSIZE / WSIZE) == NULL)
+        return -1;
+
     return 0;
-}   
+}
+
+/*
+ * extend_heap
+ * 힙이 부족할 때 힙을 더 늘리고, 새로 늘어난 공간을 free block으로 만드는 함수.
+ *
+ * 이 함수가 하는 일:
+ * 1. words를 실제 바이트 크기로 바꾼다.
+ * 2. mem_sbrk로 힙을 확장한다.
+ * 3. 새 free block의 헤더/푸터를 기록한다.
+ * 4. 새 에필로그 헤더를 다시 기록한다.
+ * 5. 앞 블록도 free라면 coalesce로 합친다.
+ *
+ * 왜 필요한가:
+ * - malloc이 들어갔을 때 들어갈 free block이 없으면 힙을 더 늘려야 하기 때문
+ */
+static void *extend_heap(size_t words)
+{
+    char *bp;
+    size_t size;
+
+    /* 블록 크기를 8바이트 정렬에 맞춘다.
+     * WSIZE는 4바이트이므로 words가 홀수면 하나 더 늘려 짝수 워드로 맞춘다.
+     */
+    if (words % 2)
+        size = (words + 1) * WSIZE;
+    else
+        size = words * WSIZE;
+
+    /* 힙 확장.
+     * mem_sbrk는 늘리기 전 힙의 끝 주소를 반환한다.
+     * 그 자리에 기존 에필로그 헤더가 있었으므로,
+     * HDRP(bp) = bp - WSIZE가 기존 에필로그 헤더를 가리키게 된다.
+     * 즉, 기존 에필로그 헤더 자리를 새 free block의 헤더로 덮어쓴다.
+     */
+    bp = mem_sbrk(size);
+    if ((long)bp == -1)
+        return NULL;
+
+    /* 새 free block 생성:
+     * 기존 에필로그 헤더 위치가 새 free block의 헤더가 된다
+     */
+    PUT(HDRP(bp), PACK(size, 0));   // 새 free block 헤더
+    PUT(FTRP(bp), PACK(size, 0));   // 새 free block 푸터
+
+    /* 힙 끝이 뒤로 밀렸으므로 새 에필로그 헤더를 다시 써야 한다 */
+    PUT(HDRP(NEXT_BLKP(bp)), PACK(0, 1));
+
+    /* 앞 블록도 free면 합쳐서 더 큰 free block으로 만든다 */
+    return coalesce(bp);
+}
+
+/*
+ * coalesce
+ * 현재 free block 주변의 free block과 병합하는 함수.
+ *
+ * 이 함수가 하는 일:
+ * - 이전 블록과 다음 블록의 할당 여부를 확인
+ * - 총 4가지 경우로 나눠 병합
+ *
+ * 왜 필요한가:
+ * - free block이 잘게 쪼개져 있으면 큰 요청을 처리하기 어려워진다
+ * - 인접한 free block은 가능한 한 합쳐서 큰 free block으로 유지하는 것이 좋다
+ */
+static void *coalesce(void *bp)
+{
+    /* 이전 블록 / 다음 블록의 alloc bit 확인 */
+    size_t prev_alloc = GET_ALLOC(FTRP(PREV_BLKP(bp)));
+    size_t next_alloc = GET_ALLOC(HDRP(NEXT_BLKP(bp)));
+
+    /* 현재 블록 크기 */
+    size_t size = GET_SIZE(HDRP(bp));
+
+    /* case 1: 양옆 모두 할당 상태
+     * -> 합칠 수 없으므로 그대로 반환
+     */
+    if (prev_alloc && next_alloc) {
+        return bp;
+    }
+
+    /* case 2: 다음 블록만 free
+     * -> 현재 + 다음 블록을 하나로 합친다
+     * 주의: HDRP를 먼저 갱신하면 FTRP는 새 size 기준으로 계산되므로
+     *       합쳐진 블록의 끝(다음 블록의 풋터 자리)에 올바르게 쓴다
+     */
+    else if (prev_alloc && !next_alloc) {
+        size += GET_SIZE(HDRP(NEXT_BLKP(bp)));
+        PUT(HDRP(bp), PACK(size, 0));
+        PUT(FTRP(bp), PACK(size, 0));
+    }
+
+    /* case 3: 이전 블록만 free
+     * -> 이전 + 현재 블록을 하나로 합친다
+     * -> 병합 후 시작 위치는 이전 블록이므로 bp를 옮긴다
+     */
+    else if (!prev_alloc && next_alloc) {
+        size += GET_SIZE(HDRP(PREV_BLKP(bp)));
+        PUT(FTRP(bp), PACK(size, 0));
+        PUT(HDRP(PREV_BLKP(bp)), PACK(size, 0));
+        bp = PREV_BLKP(bp);
+    }
+
+    /* case 4: 이전 / 다음 블록 모두 free
+     * -> 세 블록을 하나로 합친다
+     * -> 병합 후 시작 위치는 이전 블록이므로 bp를 옮긴다
+     */
+    else {
+        size += GET_SIZE(HDRP(PREV_BLKP(bp))) + GET_SIZE(HDRP(NEXT_BLKP(bp)));
+        PUT(HDRP(PREV_BLKP(bp)), PACK(size, 0));
+        PUT(FTRP(NEXT_BLKP(bp)), PACK(size, 0));
+        bp = PREV_BLKP(bp);
+    }
+
+    return bp;
+}
+
+/*
+ * find_fit
+ * first-fit 방식으로 요청 크기에 맞는 free block을 찾는 함수.
+ *
+ * 이 함수가 하는 일:
+ * - heap_listp부터 시작해서 힙을 앞에서부터 순회
+ * - free 상태이고 크기가 충분한 첫 블록을 반환
+ *
+ * 왜 필요한가:
+ * - malloc은 힙을 무조건 늘리는 게 아니라
+ *   먼저 기존 free block 중에서 재사용 가능한 공간을 찾아야 하기 때문
+ */
+static void *find_fit(size_t asize)
+{
+    void *bp;
+
+    /* 에필로그는 size가 0이므로
+     * size > 0 조건으로 에필로그 전까지 순회
+     */
+    for (bp = heap_listp; GET_SIZE(HDRP(bp)) > 0; bp = NEXT_BLKP(bp)) {
+
+        /* 현재 블록이 free이고, 요청 크기 asize가 들어갈 수 있으면 반환 */
+        if ((GET_ALLOC(HDRP(bp)) == 0) && (asize <= GET_SIZE(HDRP(bp))))
+            return bp;
+    }
+
+    /* 끝까지 못 찾으면 실패 */
+    return NULL;
+}
+
+/*
+ * place
+ * find_fit이 찾아준 free block에 실제로 요청 블록을 배치하는 함수.
+ *
+ * 이 함수가 하는 일:
+ * - 현재 free block 크기(csize)를 확인
+ * - 요청 크기(asize)를 넣고도 충분히 남으면 split
+ * - 남는 공간이 너무 작으면 통째로 할당
+ *
+ * 왜 필요한가:
+ * - 큰 free block을 그대로 다 써버리면 메모리 활용이 비효율적일 수 있다
+ * - 가능한 경우 필요한 만큼만 할당하고 나머지는 free block으로 남긴다
+ */
+static void place(void *bp, size_t asize)
+{
+    /* 현재 free block 전체 크기 */
+    size_t csize = GET_SIZE(HDRP(bp));
+
+    /* 남는 공간이 최소 블록 크기(보통 16바이트) 이상이면 split 가능 */
+    if ((csize - asize) >= (2 * DSIZE)) {
+
+        /* 앞부분을 allocated block으로 사용 */
+        PUT(HDRP(bp), PACK(asize, 1));
+        PUT(FTRP(bp), PACK(asize, 1));
+
+        /* 남은 뒷부분을 새 free block으로 둔다 */
+        bp = NEXT_BLKP(bp);
+        PUT(HDRP(bp), PACK(csize - asize, 0));
+        PUT(FTRP(bp), PACK(csize - asize, 0));
+    }
+
+    /* 남는 공간이 너무 작으면 split하지 않고 전체 블록을 통째로 할당 */
+    else {
+        PUT(HDRP(bp), PACK(csize, 1));
+        PUT(FTRP(bp), PACK(csize, 1));
+    }
+}
+
 
 /*
  * mm_malloc - brk 포인터를 늘려 새 블록을 할당한다.
