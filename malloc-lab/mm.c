@@ -24,11 +24,11 @@
  ********************************************************/
 team_t team = {
     /* 팀 이름 */
-    "ateam",
+    "정글 1조",
     /* 첫 번째 팀원 이름 */
-    "Harry Bovik",
+    "김민철",
     /* 첫 번째 팀원 이메일 */
-    "bovik@cs.cmu.edu",
+    "알아서 뭐하게",
     /* 두 번째 팀원 이름 (없으면 빈 문자열) */
     "",
     /* 두 번째 팀원 이메일 (없으면 빈 문자열) */
@@ -156,17 +156,14 @@ static void *extend_heap(size_t words)
         size = words * WSIZE;
 
     /* 힙 확장.
-     * mem_sbrk는 늘리기 전 힙의 끝 주소를 반환한다.
-     * 그 자리에 기존 에필로그 헤더가 있었으므로,
-     * HDRP(bp) = bp - WSIZE가 기존 에필로그 헤더를 가리키게 된다.
-     * 즉, 기존 에필로그 헤더 자리를 새 free block의 헤더로 덮어쓴다.
+     * 성공하면 새로 확보된 공간의 시작 주소를 반환
      */
     bp = mem_sbrk(size);
     if ((long)bp == -1)
         return NULL;
 
     /* 새 free block 생성:
-     * 기존 에필로그 헤더 위치가 새 free block의 헤더가 된다
+     * 지금 새로 확보한 공간을 하나의 free block으로 표시
      */
     PUT(HDRP(bp), PACK(size, 0));   // 새 free block 헤더
     PUT(FTRP(bp), PACK(size, 0));   // 새 free block 푸터
@@ -208,8 +205,6 @@ static void *coalesce(void *bp)
 
     /* case 2: 다음 블록만 free
      * -> 현재 + 다음 블록을 하나로 합친다
-     * 주의: HDRP를 먼저 갱신하면 FTRP는 새 size 기준으로 계산되므로
-     *       합쳐진 블록의 끝(다음 블록의 풋터 자리)에 올바르게 쓴다
      */
     else if (prev_alloc && !next_alloc) {
         size += GET_SIZE(HDRP(NEXT_BLKP(bp)));
@@ -312,27 +307,84 @@ static void place(void *bp, size_t asize)
 
 
 /*
- * mm_malloc - brk 포인터를 늘려 새 블록을 할당한다.
- * 항상 정렬 단위의 배수 크기로 할당한다.
+ * mm_malloc
+ * 사용자가 요청한 크기만큼 메모리를 할당하고 그 시작 주소를 반환하는 함수.
+ *
+ * 이 함수가 하는 일:
+ * 1. 요청 크기를 정렬 규칙에 맞는 실제 블록 크기(asize)로 변환한다.
+ * 2. find_fit으로 기존 free block 중 재사용 가능한 공간을 먼저 찾는다.
+ * 3. 찾으면 place로 그 자리에 배치하고 반환한다.
+ * 4. 못 찾으면 extend_heap으로 힙을 늘린 뒤 배치한다.
+ *
+ * 왜 필요한가:
+ * - 힙을 무조건 늘리는 게 아니라 기존 free block을 먼저 재사용해야
+ *   메모리를 효율적으로 쓸 수 있기 때문
  */
 void *mm_malloc(size_t size)
 {
-    int newsize = ALIGN(size + SIZE_T_SIZE);
-    void *p = mem_sbrk(newsize);
-    if (p == (void *)-1)
-        return NULL;
+    size_t asize;       /* 정렬과 헤더/푸터 오버헤드를 반영한 실제 블록 크기 */
+    size_t extendsize;  /* 힙을 더 늘려야 할 때 사용할 크기 */
+    char *bp;
+
+    /* 크기 0 요청은 유효하지 않으므로 즉시 반환 */
+    if (size == 0) return NULL;
+
+    /* 최소 블록 크기 보장:
+     * 헤더(4) + 푸터(4) = 8바이트 오버헤드가 있으므로
+     * payload가 아무리 작아도 전체 블록은 최소 16바이트여야 한다
+     */
+    if (size <= DSIZE)
+        asize = 2 * DSIZE;
+
+    /* 일반 크기 요청:
+     * 사용자가 요청한 크기(size)에 헤더/푸터 오버헤드(DSIZE)를 더한 뒤,
+     * DSIZE - 1을 더해서 8바이트 배수로 올림 처리한다.
+     */
     else
-    {
-        *(size_t *)p = size;
-        return (void *)((char *)p + SIZE_T_SIZE);
+        asize = DSIZE * ((size + DSIZE + (DSIZE - 1)) / DSIZE);
+
+    /* 1단계: 기존 free block에서 맞는 공간을 먼저 찾는다 */
+    if ((bp = find_fit(asize)) != NULL) {
+        place(bp, asize);
+        return bp;
     }
+
+    /* 2단계: 맞는 공간이 없으면 힙을 늘린다.
+     * 요청 크기와 CHUNKSIZE 중 큰 쪽으로 늘린다.
+     * 이유: 너무 조금씩 늘리면 extend_heap 호출이 잦아져 비효율적이기 때문
+     */
+    extendsize = MAX(asize, CHUNKSIZE);
+    bp = extend_heap(extendsize / WSIZE);
+    if (bp == NULL) return NULL;
+
+    place(bp, asize);
+    return bp;
 }
 
 /*
- * mm_free - 현재 naive 구현에서는 아무 일도 하지 않는다.
+ * mm_free
+ * 사용 중인 블록을 반납하고 free 상태로 바꾸는 함수.
+ *
+ * 이 함수가 하는 일:
+ * 1. 해당 블록의 크기를 헤더에서 읽는다.
+ * 2. 헤더와 푸터의 alloc bit를 0으로 바꿔 free 상태로 표시한다.
+ * 3. coalesce를 호출해 인접한 free block과 합친다.
+ *
+ * 왜 필요한가:
+ * - alloc bit를 0으로 바꿔야 find_fit이 이 블록을 재사용 가능한 공간으로 인식한다.
+ * - coalesce를 바로 호출해야 외부 단편화를 줄일 수 있다.
  */
-void mm_free(void *ptr)
+void mm_free(void *bp)
 {
+    /* 블록 크기를 헤더에서 읽는다 */
+    size_t size = GET_SIZE(HDRP(bp));
+
+    /* 헤더와 푸터를 free 상태(alloc=0)로 갱신한다 */
+    PUT(HDRP(bp), PACK(size, 0));
+    PUT(FTRP(bp), PACK(size, 0));
+
+    /* 인접한 free block이 있으면 합친다 */
+    coalesce(bp);
 }
 
 /*
