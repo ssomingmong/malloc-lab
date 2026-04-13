@@ -88,10 +88,6 @@ static void place(void *bp, size_t asize);
  * 1. 패딩 / 프롤로그 / 에필로그를 메모리에 기록한다.
  * 2. heap_listp를 이후 블록 순회에 편한 위치로 옮긴다.
  * 3. 실제로 malloc이 사용할 첫 free block을 만들기 위해 extend_heap을 호출한다.
- *
- * 왜 필요한가:
- * - 힙의 맨 앞과 맨 끝을 일반 블록처럼 다루기 위해
- * - 이후 coalesce, NEXT_BLKP 같은 매크로 계산을 안전하게 하기 위해
  */
 int mm_init(void)
 {
