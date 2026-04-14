@@ -74,11 +74,18 @@ team_t team = {
 //이전 블록 찾기
 #define PREV_BLKP(bp) ((char *)(bp) - GET_SIZE(((char *)(bp) - DSIZE)))
 
+#define PREV_FREEP(bp) *(void **)(bp)
+#define NEXT_FREEP(bp) (*(void **)((char *)(bp) + sizeof(void *)))
+#define MINBLOCKSIZE 24 
+
 static char *heap_listp;
 static void *extend_heap(size_t words);
 static void *coalesce(void *bp);
 static void *find_fit(size_t asize);
 static void place(void *bp, size_t asize);
+static void *free_listp = NULL;
+static void insert_node(void *bp);
+static  void remove_node(void *bp);
 
 /*
  * mm_init
@@ -91,6 +98,9 @@ static void place(void *bp, size_t asize);
  */
 int mm_init(void)
 {
+
+    free_listp = NULL;
+
     /* [패딩][프롤로그 헤더][프롤로그 푸터][에필로그 헤더]
      * 총 4워드(16바이트) 공간 확보
      */
@@ -121,7 +131,7 @@ int mm_init(void)
     if (extend_heap(CHUNKSIZE / WSIZE) == NULL)
         return -1;
 
-    return 0;
+    return 0;   
 }
 
 /*
@@ -196,6 +206,7 @@ static void *coalesce(void *bp)
      * -> 합칠 수 없으므로 그대로 반환
      */
     if (prev_alloc && next_alloc) {
+        insert_node(bp);
         return bp;
     }
 
@@ -203,9 +214,13 @@ static void *coalesce(void *bp)
      * -> 현재 + 다음 블록을 하나로 합친다
      */
     else if (prev_alloc && !next_alloc) {
+        remove_node(NEXT_BLKP(bp));
         size += GET_SIZE(HDRP(NEXT_BLKP(bp)));
         PUT(HDRP(bp), PACK(size, 0));
         PUT(FTRP(bp), PACK(size, 0));
+        insert_node(bp);
+
+        return bp;
     }
 
     /* case 3: 이전 블록만 free
@@ -213,10 +228,15 @@ static void *coalesce(void *bp)
      * -> 병합 후 시작 위치는 이전 블록이므로 bp를 옮긴다
      */
     else if (!prev_alloc && next_alloc) {
+        remove_node(PREV_BLKP(bp));
         size += GET_SIZE(HDRP(PREV_BLKP(bp)));
+
         PUT(FTRP(bp), PACK(size, 0));
         PUT(HDRP(PREV_BLKP(bp)), PACK(size, 0));
+
         bp = PREV_BLKP(bp);
+        insert_node(bp);
+        return bp;
     }
 
     /* case 4: 이전 / 다음 블록 모두 free
@@ -224,10 +244,17 @@ static void *coalesce(void *bp)
      * -> 병합 후 시작 위치는 이전 블록이므로 bp를 옮긴다
      */
     else {
+        remove_node(PREV_BLKP(bp));
+        remove_node(NEXT_BLKP(bp));
+
         size += GET_SIZE(HDRP(PREV_BLKP(bp))) + GET_SIZE(HDRP(NEXT_BLKP(bp)));
+
         PUT(HDRP(PREV_BLKP(bp)), PACK(size, 0));
         PUT(FTRP(NEXT_BLKP(bp)), PACK(size, 0));
+
         bp = PREV_BLKP(bp);
+        insert_node(bp);
+        return bp;
     }
 
     return bp;
@@ -245,23 +272,34 @@ static void *coalesce(void *bp)
  * - malloc은 힙을 무조건 늘리는 게 아니라
  *   먼저 기존 free block 중에서 재사용 가능한 공간을 찾아야 하기 때문
  */
-static void *find_fit(size_t asize)
-{
+// static void *find_fit(size_t asize)
+// {
+//     void *bp;
+
+//     /* 에필로그는 size가 0이므로
+//      * size > 0 조건으로 에필로그 전까지 순회
+//      */
+//     for (bp = heap_listp; GET_SIZE(HDRP(bp)) > 0; bp = NEXT_BLKP(bp)) {
+
+//         /* 현재 블록이 free이고, 요청 크기 asize가 들어갈 수 있으면 반환 */
+//         if ((GET_ALLOC(HDRP(bp)) == 0) && (asize <= GET_SIZE(HDRP(bp))))
+//             return bp;
+//     }
+
+//     /* 끝까지 못 찾으면 실패 */
+//     return NULL;
+// }
+
+static void *find_fit(size_t asize) {
     void *bp;
-
-    /* 에필로그는 size가 0이므로
-     * size > 0 조건으로 에필로그 전까지 순회
-     */
-    for (bp = heap_listp; GET_SIZE(HDRP(bp)) > 0; bp = NEXT_BLKP(bp)) {
-
-        /* 현재 블록이 free이고, 요청 크기 asize가 들어갈 수 있으면 반환 */
-        if ((GET_ALLOC(HDRP(bp)) == 0) && (asize <= GET_SIZE(HDRP(bp))))
+    for(bp = free_listp; bp != NULL; bp = NEXT_FREEP(bp)) {
+        if(GET_SIZE(HDRP(bp)) >= asize) {
             return bp;
+        }
     }
-
-    /* 끝까지 못 찾으면 실패 */
     return NULL;
 }
+
 
 /*
  * place
@@ -281,8 +319,10 @@ static void place(void *bp, size_t asize)
     /* 현재 free block 전체 크기 */
     size_t csize = GET_SIZE(HDRP(bp));
 
+    remove_node(bp);
+
     /* 남는 공간이 최소 블록 크기(보통 16바이트) 이상이면 split 가능 */
-    if ((csize - asize) >= (2 * DSIZE)) {
+    if ((csize - asize) >= MINBLOCKSIZE) {
 
         /* 앞부분을 allocated block으로 사용 */
         PUT(HDRP(bp), PACK(asize, 1));
@@ -292,6 +332,8 @@ static void place(void *bp, size_t asize)
         bp = NEXT_BLKP(bp);
         PUT(HDRP(bp), PACK(csize - asize, 0));
         PUT(FTRP(bp), PACK(csize - asize, 0));
+
+        insert_node(bp);
     }
 
     /* 남는 공간이 너무 작으면 split하지 않고 전체 블록을 통째로 할당 */
@@ -401,4 +443,29 @@ void *mm_realloc(void *ptr, size_t size)
     memcpy(newptr, oldptr, copySize);
     mm_free(oldptr);
     return newptr;
+}
+
+void insert_node(void *bp){
+    PREV_FREEP(bp) = NULL;
+    NEXT_FREEP(bp) = free_listp;
+    
+    if(free_listp != NULL) {
+        PREV_FREEP(free_listp) = bp;  
+    }
+
+    free_listp = bp;
+}
+
+void remove_node(void *bp) {
+    if(PREV_FREEP(bp) != NULL) {
+        NEXT_FREEP(PREV_FREEP(bp)) = NEXT_FREEP(bp);
+    }
+
+    else {
+        free_listp = NEXT_FREEP(bp);
+    }
+
+    if(NEXT_FREEP(bp) != NULL) {
+        PREV_FREEP(NEXT_FREEP(bp)) = PREV_FREEP(bp);
+    }
 }
