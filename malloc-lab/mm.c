@@ -74,18 +74,27 @@ team_t team = {
 //이전 블록 찾기
 #define PREV_BLKP(bp) ((char *)(bp) - GET_SIZE(((char *)(bp) - DSIZE)))
 
+/* explicit free list용 포인터 접근 매크로
+ * free block의 payload 앞쪽에 prev/next 포인터를 저장한다.
+ * bp가 가리키는 위치(payload 시작)에 prev 포인터,
+ * 그 다음 8바이트 위치에 next 포인터가 들어간다.
+ */
 #define PREV_FREEP(bp) *(void **)(bp)
 #define NEXT_FREEP(bp) (*(void **)((char *)(bp) + sizeof(void *)))
-#define MINBLOCKSIZE 24 
 
-static char *heap_listp;
+/* explicit free list에서 최소 블록 크기:
+ * 헤더(4) + prev 포인터(8) + next 포인터(8) + 푸터(4) = 24바이트
+ */
+#define MINBLOCKSIZE 24
+
+static char *heap_listp;            /* 힙 전체 순회용 기준 포인터 (프롤로그 블록 위치) */
 static void *extend_heap(size_t words);
 static void *coalesce(void *bp);
 static void *find_fit(size_t asize);
 static void place(void *bp, size_t asize);
-static void *free_listp = NULL;
-static void insert_node(void *bp);
-static  void remove_node(void *bp);
+static void *free_listp = NULL;     /* explicit free list의 시작 노드 (가장 최근에 해제된 블록) */
+static void insert_node(void *bp);  /* free list 맨 앞에 노드를 삽입 */
+static void remove_node(void *bp);  /* free list에서 노드를 제거 */
 
 /*
  * mm_init
@@ -290,13 +299,28 @@ static void *coalesce(void *bp)
 //     return NULL;
 // }
 
+/*
+ * find_fit (explicit free list 버전)
+ * free list를 순회하면서 요청 크기에 맞는 첫 번째 블록을 찾는다.
+ *
+ * implicit 버전과의 차이:
+ * - implicit: 힙 전체를 처음부터 끝까지 순회 (할당된 블록도 다 지나감)
+ * - explicit: free 블록만 연결된 리스트를 순회 (할당된 블록은 건너뜀 → 더 빠름)
+ */
 static void *find_fit(size_t asize) {
     void *bp;
+
+    /* free list의 첫 노드(free_listp)부터 시작해서
+     * next 포인터를 따라가며 순회한다.
+     * NULL을 만나면 리스트 끝이므로 종료.
+     */
     for(bp = free_listp; bp != NULL; bp = NEXT_FREEP(bp)) {
         if(GET_SIZE(HDRP(bp)) >= asize) {
             return bp;
         }
     }
+
+    /* 끝까지 못 찾으면 실패 */
     return NULL;
 }
 
@@ -445,26 +469,56 @@ void *mm_realloc(void *ptr, size_t size)
     return newptr;
 }
 
+/*
+ * insert_node
+ * free block을 free list의 맨 앞에 삽입하는 함수. (LIFO 방식)
+ *
+ * 이 함수가 하는 일:
+ * 1. 새 노드의 prev를 NULL로 설정 (맨 앞이니까 이전이 없다)
+ * 2. 새 노드의 next를 기존 첫 노드(free_listp)로 연결
+ * 3. 기존 첫 노드가 있으면 그 노드의 prev를 새 노드로 연결
+ * 4. free_listp를 새 노드로 갱신
+ *
+ * 왜 맨 앞에 넣는가:
+ * - 가장 최근에 해제된 블록을 먼저 재사용하면
+ *   캐시 효율이 좋고 구현도 단순하다
+ */
 void insert_node(void *bp){
-    PREV_FREEP(bp) = NULL;
-    NEXT_FREEP(bp) = free_listp;
-    
+    PREV_FREEP(bp) = NULL;          /* 맨 앞이므로 prev 없음 */
+    NEXT_FREEP(bp) = free_listp;    /* 기존 첫 노드를 next로 연결 */
+
+    /* 기존 첫 노드가 있으면, 그 노드의 prev를 새 노드로 설정 */
     if(free_listp != NULL) {
-        PREV_FREEP(free_listp) = bp;  
+        PREV_FREEP(free_listp) = bp;
     }
 
+    /* free list의 시작을 새 노드로 갱신 */
     free_listp = bp;
 }
 
+/*
+ * remove_node
+ * free list에서 특정 블록을 제거하는 함수.
+ *
+ * 이 함수가 하는 일:
+ * - bp의 앞 노드와 뒷 노드를 직접 이어붙여서 bp를 리스트에서 빼낸다
+ * - bp가 맨 앞(free_listp)이면 free_listp를 다음 노드로 갱신한다
+ *
+ * 언제 호출되는가:
+ * - place: free block을 할당할 때 (더 이상 free가 아니니까 리스트에서 빼야 함)
+ * - coalesce: 병합 대상 블록을 리스트에서 빼고, 합친 블록을 다시 넣을 때
+ */
 void remove_node(void *bp) {
+    /* bp 앞에 노드가 있으면: 앞 노드의 next를 bp의 next로 연결 */
     if(PREV_FREEP(bp) != NULL) {
         NEXT_FREEP(PREV_FREEP(bp)) = NEXT_FREEP(bp);
     }
-
+    /* bp가 맨 앞이면: free_listp를 bp의 next로 갱신 */
     else {
         free_listp = NEXT_FREEP(bp);
     }
 
+    /* bp 뒤에 노드가 있으면: 뒷 노드의 prev를 bp의 prev로 연결 */
     if(NEXT_FREEP(bp) != NULL) {
         PREV_FREEP(NEXT_FREEP(bp)) = PREV_FREEP(bp);
     }
